@@ -411,13 +411,13 @@ bool os_thread_self_enforce_tpro_to_ronly(void* header) {
     uintptr_t sprr = os_read_sprr();
     uintptr_t tpro_bit = (1UL << 36);
     
-    // already enabled, ignore
+    // already disabled, ignore
     if (!(sprr & tpro_bit)) {
         return true;
     }
-    
-    sprr|= ~tpro_bit;
-    
+
+    sprr &= ~tpro_bit;
+
     __asm__ __volatile__("mov x0, %0\n"
                          "msr s3_6_c15_c1_5, x0\n"
                          "isb sy\n" ::"r"(sprr)
