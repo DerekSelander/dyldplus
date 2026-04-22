@@ -1103,9 +1103,11 @@ void mach_exception_remove_breakpoint(BPID identifier) {
             prev = tmp;
             tmp = tmp->next;
         }
+        if (tmp != NULL) {
+            prev->next = tmp->next;  // unlink mid-list node
+        }
     }
-    
-    
+
     if (tmp) {
         // if thread, walk it again and see if there are any other references to the thread
         // if no others, we can remove a thread exception
