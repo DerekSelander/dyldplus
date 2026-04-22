@@ -5,10 +5,6 @@
 
 #import "testlib.h"
 
-static bool objcloadcheck = false ;
-static bool constructorInitCheck = false ;
-
-
 @interface MEOWMEOWWOW : NSObject
 @end
 @implementation MEOWMEOWWOW

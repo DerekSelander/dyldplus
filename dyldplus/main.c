@@ -30,7 +30,7 @@ int main(int argc, const char * argv[]) {
     }
     
     printf("handle is %p, mem is %p\n", handle, out_rx_mem);
-    printf("dlerror is: \"%s\"\n", dlerror());
+    printf("dlerror is: \"%s\"\n", dlerror() ? dlerror() : "none!");
     dlclose(handle);
     
     printf("main executable shutting down now\n");

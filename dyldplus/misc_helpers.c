@@ -32,6 +32,7 @@
 #include <mach/mach.h>
 #include <mach-o/dyld_images.h>
 #include <ctype.h>
+
 #include "misc_helpers.h"
 
 __BEGIN_DECLS
@@ -108,19 +109,17 @@ int g_verbose = 10;
 #endif
 
 
-
 #define PRINT_DEBUG(f_, ...) if (g_print_debug) { os_log(OS_LOG_DEFAULT, f_, ##__VA_ARGS__); }
 #define PRINT_ERROR(f_, ...) if (g_print_debug) { os_log_error(OS_LOG_DEFAULT, f_, ##__VA_ARGS__); }
 
 #pragma mark - internal symbols -
 
 
-__unused
-static bool g_print_debug =
+__unused static bool g_print_debug =
 #if DEBUG
-true;
+    true;
 #else
-false;
+    false;
 #endif
 
 #pragma mark - misc
@@ -182,16 +181,12 @@ void hexdump(void *mem, size_t len, uintptr_t start_address)
                     } else {
                         log_outn("  ");
                     }
-//                    printf("        ");
                 }
                 else {
                     log_outn("%08x", *(uint32_t*)&mem[j]);
                 }
                 log_outn(" ");
             }
-
-
-
 
             for(j = i - (HEXDUMP_COLS - 1); j <= i; j++)
             {
@@ -472,15 +467,28 @@ vm_size_t vm_get_page_size(void) {
     return sz;
 }
 
-// set a symbol breakpoint
-// script e = lldb.SBError(); content = lldb.process.ReadMemory(`$arg2`, `$arg3`, e); lldb.process.WriteMemory(`$arg1`, content, e) ; e
-// set to automatically continue
 __attribute__((visibility("default")))
-void lldb_callout(vm_address_t address, char* new_value, vm_size_t size) {
+bool lldb_rx_callout(vm_address_t address, char* new_value, vm_size_t size)
+#if TARGET_OS_IPHONE // tell them how you truly feel, Derek
+__asm__("$$$fuck_this_ios_RX_shit$$$")
+#endif
+;
+
+bool lldb_rx_callout(vm_address_t address, char* new_value, vm_size_t size)  {
     
+    if (*(uint32_t*)lldb_rx_callout != LLDB_BREAKPOINT_OPCODE) {
+        return false;
+    }
+    
+    
+    
+    return true;
 }
 
 bool vm_needs_ios26_memory_prot_mitigation(void) {
+    
+#if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
+    
     source_version_t version = {0};
     static int *image_notifier_func = NULL;
     if (!version.major) {
@@ -494,7 +502,6 @@ bool vm_needs_ios26_memory_prot_mitigation(void) {
         gDyldMH = (struct mach_header_64*)all_infos->dyldImageLoadAddress;
         mh_for_each_symbol(gDyldMH,  ^(const char *symbolName, uint64_t n_value, uint8_t n_type, uint8_t n_sect, uint16_t n_desc, bool *stop) {
             
-//            printf("%s\n", symbolName);
             if (strcmp("lldb_image_notifier", symbolName) == 0) {
                 image_notifier_func = (void*)n_value;
                 *stop = true;
@@ -508,12 +515,21 @@ bool vm_needs_ios26_memory_prot_mitigation(void) {
     if (version.major < 1318) {
         return false;
     }
+    
+    // one of the many ways to check if we're being debugged. debugserver puts a breakpoint on this
+    if (image_notifier_func && *(uint32_t*)image_notifier_func != LLDB_BREAKPOINT_OPCODE) {
+        log_warn("We are not being debugged! RX memory allocation will not work\n");
+    }
+    
     return true;
+#else
+    return false;
+#endif
 }
 
 bool vm_handle_ios26_make_mem_rx(vm_address_t address, char* new_value, vm_size_t size) {
     
-    lldb_callout(address, new_value, size);
+    lldb_rx_callout(address, new_value, size);
     
     int *opcode = (int*)address;
     for (int i = 0; i < size / sizeof(uint32_t); i++) {
@@ -558,12 +574,11 @@ static kern_return_t _vm_patch_executable_memory_internal(task_t task, vm_addres
 kern_return_t vm_patch_executable_memory(task_t task, vm_address_t address, char* new_value, vm_size_t size) {
 
     kern_return_t kr = 0;
-#if !TARGET_OS_OSX
-    if (vm_needs_ios26_memory_prot_mitigation()) {
+    // if remote task && ios 26+, we'd be using a jb'd device with entitlements
+    if (vm_needs_ios26_memory_prot_mitigation() && mach_task_is_self(task)) {
         bool success = vm_handle_ios26_make_mem_rx(address, new_value, size);
         return success ? KERN_SUCCESS : KERN_FAILURE;
     }
-#endif
     
     kern_return_t (*local_vm_protect)(vm_map_t,vm_address_t,vm_size_t,boolean_t,vm_prot_t) = vm_protect;
     
@@ -861,24 +876,6 @@ uint32_t op_create_mov_opcode(uint8_t dreg, uint8_t lsl, int16_t value)
     return op;
 }
 
-void mem_create_opcodes_to_address(void *target) {
-    __asm__ volatile (
-                      // movz sets bits [15:0] of x16 to 0xCDEF (lower half of 0x1234567890ABCDEF),
-                      // zeroing the upper bits.  “movz” is an assembler alias of “mov” for a 16-bit immediate.
-                      "movz  x16, #0\n"
-                      // movk (lsl #16) patches bits [31:16] to 0x90AB, preserving lower half.
-                      "movk  x16, #0x0, lsl #16\n"
-                      // movk (lsl #32) patches bits [47:32] to 0x5678.
-                      "movk  x16, #0x0, lsl #32\n"
-                      // movk (lsl #48) patches bits [63:48] to 0x1234.
-                      "movk  x16, #0x0, lsl #48\n"
-                      // Finally, branch to the address now in x16.
-                      "br    x16\n"
-                      :
-                      : /* no inputs */
-                      : "x16", "memory"
-                      );
-}
 
 static inline void jump_to_address(void (*target)(void)) {
     __asm__ volatile(
@@ -897,9 +894,11 @@ uint32_t op_create_svc_opcode(uint16_t imm16) {
     return 0xD4000001 | ((uint32_t)imm16 << 5);
 }
 
+
 uint32_t op_create_ret_opcode(void) {
     return 0xd65f03c0;
 }
+
 
 uint32_t op_create_brk_opcode(uint8_t ident) {
     return LLDB_BREAKPOINT_OPCODE  | ident;
@@ -908,7 +907,6 @@ uint32_t op_create_brk_opcode(uint8_t ident) {
 
 /// mig generated structs, extracted from mig mach_exec.defs
 #pragma pack(push, 4)
-
 typedef struct {
     mach_msg_header_t Head;
     /* start of the kernel processed data */
@@ -955,12 +953,6 @@ typedef struct {
 #pragma pack(pop)
 
 //////// breakpoint stuff
-///
-///
-
-
-
-
 static dispatch_semaphore_t exception_server_semaphore = NULL;
 static struct ExceptionCallback *g_exception_handlers = NULL;
 
@@ -969,7 +961,6 @@ static void* exception_server_thread(void *arg) {
     dispatch_semaphore_signal(exception_server_semaphore);
     
     kern_return_t kr = KERN_SUCCESS;
-    
     
     while(1) {
         #define GOOD_E_NUFF_BUFSIZE 0x1000
@@ -1026,7 +1017,7 @@ static void* exception_server_thread(void *arg) {
         
 
         bool handled = false;
-        void* pc = (void*)strip_pac(get_thread_reg(state, pc));
+        void* pc = (void*)strip_pac((void*)get_thread_reg(state, pc));
         ExceptionCallback_t *tmp = g_exception_handlers;
         
         while (tmp) {
@@ -1082,6 +1073,7 @@ static void* exception_server_thread(void *arg) {
     return NULL;
 }
 
+
 static bool setup_exception_server_thread(void) {
     exception_server_semaphore = dispatch_semaphore_create(0);
     pthread_t exception_pthread = NULL;
@@ -1097,6 +1089,7 @@ static bool setup_exception_server_thread(void) {
     
     return dispatch_semaphore_wait(exception_server_semaphore, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0 ? true : false;
 }
+
 
 void mach_exception_remove_breakpoint(BPID identifier) {
     ExceptionCallback_t *tmp  = g_exception_handlers;
@@ -1143,11 +1136,13 @@ void mach_exception_remove_breakpoint(BPID identifier) {
     }
 }
 
+
 void mach_exception_cleanup_breakpoints(void) {
     while (g_exception_handlers != NULL) {
         mach_exception_remove_breakpoint(g_exception_handlers->bid);
     }
 }
+
 
 BPID mach_exception_add_breakpoint_handler(task_t task, void* address, bool use_thread, thread_t thread, ExeceptionHandlerCallback callback, ExceptionPostContinueCallback postCallback) {
     static dispatch_once_t onceToken;
@@ -1280,7 +1275,6 @@ struct LinkEditInfo
     struct LayoutInfo                layout;
 };
 
-
 struct dyld_cache_local_symbols_info
 {
     uint32_t    nlistOffset;        // offset into this chunk of nlist entries
@@ -1304,7 +1298,6 @@ struct dyld_cache_local_symbols_entry_64
     uint32_t    nlistStartIndex;    // start index of locals for this dylib
     uint32_t    nlistCount;         // number of local symbols for this dylib
 };
-
 
 struct dyld_cache_header
 {
@@ -2057,6 +2050,7 @@ kern_return_t dtask_get_dyld_all_image_infos(task_t task, struct dyld_all_image_
     return KERN_SUCCESS;
 }
 
+
 kern_return_t dtask_iterate_images(task_t task, DyldImageCallback callback) {
     
     struct dyld_all_image_infos all_image_infos = {};
@@ -2084,6 +2078,7 @@ kern_return_t dtask_iterate_images(task_t task, DyldImageCallback callback) {
     return KERN_SUCCESS;
 }
 
+
 kern_return_t dtask_iterate_threads(task_t task, ThreadCallback callback) {
     thread_array_t thread_list = NULL;
     mach_msg_type_number_t thread_count;
@@ -2099,6 +2094,7 @@ kern_return_t dtask_iterate_threads(task_t task, ThreadCallback callback) {
     HANDLE_ERR_RET(vm_deallocate(mach_task_self(), (vm_address_t)thread_list, thread_count * sizeof(thread_act_t)));
     return KERN_SUCCESS;
 }
+
 
 bool dtask_has_pointer_authentication(task_t task) {
     static dispatch_once_t onceToken;
@@ -2149,6 +2145,7 @@ const char* dis_get_name_4_unote_kind(DispatchUnoteKind k) {
     }
     return "bad kind";
 }
+
 
 kern_return_t dtask_iterate_uptrs(task_t task, IterateUptrsCallback callback) {
     
@@ -2282,10 +2279,10 @@ kern_return_t dtask_iterate_uptrs(task_t task, IterateUptrsCallback callback) {
     return KERN_SUCCESS;
 }
 
+
 kern_return_t dtask_find_mach_ports_for_xpc_service(task_t task, const char* service, mach_port_t *sendp, mach_port_t *recvp) {
     
     kern_return_t kr = KERN_SUCCESS;
-    
     dtask_iterate_uptrs(task, ^(task_t task, uintptr_t unote_ptr, dispatch_unote_s * _Nonnull s, DispatchTypes * _Nonnull types, bool * _Nonnull stop) {
         if (types->kind == DispatchKind_mach_recv_channel) {
             struct dispatch_mach_recv_refs_s *dmrr = &s->_dmrr;
@@ -2293,7 +2290,6 @@ kern_return_t dtask_find_mach_ports_for_xpc_service(task_t task, const char* ser
                 struct xpc_connection_internal_s connection = {};
                 vm_size_t sz = 0;
                 HANDLE_ERR(vm_read_overwrite(task, (vm_address_t)strip_pac(dmrr->dmrr_handler_ctxt), sizeof(connection), (vm_address_t)&connection, &sz));
-                
                 
                 if (!connection.queue) {
                     return;
@@ -2521,7 +2517,7 @@ bool sym_get_symbol_for_address(task_t task,  uintptr_t remote_addr, const char*
     return true;
 }
 
-#pragma mark - dsc -
+#pragma mark - sandbox -
 
 typedef enum sandbox_filter_type {
     SANDBOX_FILTER_NONE,
@@ -2535,8 +2531,7 @@ typedef enum sandbox_filter_type {
 extern const enum sandbox_filter_type SANDBOX_CHECK_NO_REPORT __attribute__((weak_import));
 
 // want to find more? dsdump /usr/lib/libsandbox.1.dylib -S  | grep \-
-static bool sandboxBlocked(pid_t pid, const char* path, const char* kind)
-{
+static bool sandboxBlocked(pid_t pid, const char* path, const char* kind) {
     extern int sandbox_check(pid_t pid, const char *operation, enum sandbox_filter_type type, ...);
     sandbox_filter_type filter = (sandbox_filter_type)(SANDBOX_FILTER_PATH | SANDBOX_CHECK_NO_REPORT);
     
@@ -2544,18 +2539,15 @@ static bool sandboxBlocked(pid_t pid, const char* path, const char* kind)
     return rc;
 }
 
-bool sandbox_blocks_mmap(pid_t pid, const char* path)
-{
+bool sandbox_blocks_mmap(pid_t pid, const char* path) {
     return sandboxBlocked(pid, path, "file-map-executable");
 }
 
-bool sandbox_blocks_open(pid_t pid, const char* path)
-{
+bool sandbox_blocks_open(pid_t pid, const char* path) {
     return sandboxBlocked(pid, path, "file-read-data");
 }
 
-bool sandbox_blocks_stat(pid_t pid, const char* path)
-{
+bool sandbox_blocks_stat(pid_t pid, const char* path) {
     return sandboxBlocked( pid, path, "file-read-metadata");
 }
 
@@ -2575,7 +2567,7 @@ uintptr_t dsc_get_slide(void) {
 void dsc_iterate_images(DSCImageCallback callback) {
     
     if (!dyld_shared_cache_file_path || !dyld_shared_cache_for_file || !dyld_shared_cache_for_each_image) {
-        log_err("needed dyld functions not resolved")
+        log_err("needed dyld functions not resolved\n")
         return;
     }
     
@@ -2602,13 +2594,10 @@ void dsc_iterate_images(DSCImageCallback callback) {
             const char *filepath = dyld_image_get_installname(image);
             local_sections.count = 0;
             if (local_sections.count >= 800) {
-                log_err("hit max count");
+                log_err("hit max count\n");
                 return;
             }
             dyld_image_for_each_section_info(image, ^(const char *segmentName, const char *sectionName, uint64_t vmAddr, uint64_t vmSize) {
-                
-                
-                
                 local_sections.sections[local_sections.count].addr = vmAddr + slide;
                 local_sections.sections[local_sections.count].size = vmSize;
                 local_sections.sections[local_sections.count].segment = segmentName;
@@ -2618,8 +2607,6 @@ void dsc_iterate_images(DSCImageCallback callback) {
             
             callback(index++, filepath, (void*)&local_sections, &stop);
         });
-        
-        
     });
 }
 

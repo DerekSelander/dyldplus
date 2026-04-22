@@ -86,7 +86,7 @@ extern int g_verbose;
 #endif
 
 #ifndef log_err
-#define log_err(S, ...)  { fprintf(stderr, "ERR: %s:%5d: ", __FILE__, __LINE__);} fprintf(stderr, S, ##__VA_ARGS__);
+#define log_err(S, ...)  { fprintf(stderr, "ERR: %s:%5d: ", __FILE__, __LINE__);} fprintf(stderr, S "\n", ##__VA_ARGS__);
 #endif
 
 #ifndef log_warn

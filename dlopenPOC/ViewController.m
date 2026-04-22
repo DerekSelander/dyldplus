@@ -20,7 +20,8 @@
 #include <sys/wait.h>
 #import <ifaddrs.h>
 
-
+// xcrun -sdk iphonesimulator clang -fmodules  /Users/feet/code/dyldplus/testlib/testlib.m   -o /tmp/woot   -target arm64-apple-ios15.0-simulator -bundle
+// cat /tmp/woot | nc 127.0.0.1 3501
 #define LISTEN_PORT 3501
 #define READ_CHUNK_SIZE 4096 /* 4 KiB blocks for syscalls */
 
@@ -335,6 +336,9 @@ static void image_update(unsigned imageCount, const struct mach_header* mhs[], c
     ]];
     
     [self refreshDataSourceAndCallTableViewReload:YES];
+    
+  void* h =    dlopen("/Library/Developer/CoreSimulator/Volumes/iOS_23C54/Library/Developer/CoreSimulator/Profiles/Runtimes/iOS 26.2.simruntime/Contents/Resources/RuntimeRoot/System/Library/Frameworks/Accelerate.framework/Frameworks/vImage.framework/Libraries/libCGInterfaces.dylib", 2);
+    dlopen_dump_handle(h);
 }
 
 

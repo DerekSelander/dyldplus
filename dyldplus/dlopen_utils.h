@@ -42,4 +42,6 @@ void* dlopen_exe(const char* path, int mode);
 void* mmap_test_file(const char * filename);
 #endif
 
+void dlopen_dump_handle(void* handle);
+
 #endif /* dyldplus_h */

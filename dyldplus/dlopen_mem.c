@@ -24,12 +24,13 @@
 
 #include "dlopen_utils.h"
 #include "misc_helpers.h"
+#include "dyld_helpers.h"
 
 #pragma mark - dyld internals
 
 
 // diag is just a big buffer for an error message with some stuff after
-#define DIAG_ERROR(X) ((X).space[0])
+#define DIAG_ERROR(X) ((X).space[3])
 #define GET_DIAG_MSG(X) ((X).space[0] ? (const char*)((X).space[0]) : NULL)
 
 // a lot of c++ classes we'll just bzero the contents. Use a "safe" amount of space for dyld's c++ objects
@@ -125,8 +126,183 @@ static JustInTimeLoaderApplyFixups applyFixupsFuncBackup = NULL;
 
 static JustInTimeLoaderLoadDependents loadDependentsFunc = NULL;
 
+
+struct DylibPatch {
+    int64_t             overrideOffsetOfImpl;   // this is a signed so that it can reach re-expoted symbols in another dylib
+
+    // We need a few special values for markers.  These shouldn't be valid offsets
+//    enum : int64_t {
+//        endOfPatchTable     = -1,
+//        missingSymbol       = 0,
+//        objcClass           = 1,
+//        singleton           = 2
+//    };
+};
+
+struct PseudoDylib {
+
+
+    void*                                                   base;// = nullptr;          // base of PseudoDylib address range.
+    size_t                                                  size;// = 0;                // size of PseudoDylib address range.
+    /*PseudoDylibCallbacks */ void*     callbacks;// = nullptr;     // Callbacks for this PseudoDylib.
+    void*                                                   context;// = nullptr;       // Context pointer for callbacks.
+    const char*                                             identifier;// = nullptr;    // PseudeDylib name from LC_ID_DYLIB.
+};
+
+
+enum _dyld_section_location_kind {
+    // TEXT:
+    _dyld_section_location_text_swift5_protos                  = 0x0,
+    _dyld_section_location_text_swift5_proto,
+    _dyld_section_location_text_swift5_types,
+    _dyld_section_location_text_swift5_replace,
+    _dyld_section_location_text_swift5_replace2,
+    _dyld_section_location_text_swift5_ac_funcs,
+
+    // DATA*:
+    _dyld_section_location_objc_image_info,
+    _dyld_section_location_data_sel_refs,
+    _dyld_section_location_data_msg_refs,
+    _dyld_section_location_data_class_refs,
+    _dyld_section_location_data_super_refs,
+    _dyld_section_location_data_protocol_refs,
+    _dyld_section_location_data_class_list,
+    _dyld_section_location_data_non_lazy_class_list,
+    _dyld_section_location_data_stub_list,
+    _dyld_section_location_data_category_list,
+    _dyld_section_location_data_category_list2,
+    _dyld_section_location_data_non_lazy_category_list,
+    _dyld_section_location_data_protocol_list,
+    _dyld_section_location_data_objc_fork_ok,
+    _dyld_section_location_data_raw_isa,
+
+    // Note, always add new entries before this
+    _dyld_section_location_count,
+};
+
+struct SectionLocations
+{
+    uint32_t version;// = 1;
+    uint32_t flags;//   = 0;
+
+//    static constexpr uint32_t count = _dyld_section_location_count;
+
+    uint64_t offsets[_dyld_section_location_count];
+    uint64_t sizes[_dyld_section_location_count];
+};
+
+ struct internal_dylib_loader_t {
+    uint32_t      magic;                    // kMagic
+    const uint16_t      isPrebuilt         :  1,  // PrebuiltLoader vs JustInTimeLoader
+    dylibInDyldCache   :  1,
+    hasObjC            :  1,
+    mayHavePlusLoad    :  1,
+    hasReadOnlyData    :  1,  // __DATA_CONST.  Don't use directly.  Use hasConstantSegmentsToProtect()
+    neverUnload        :  1,  // part of launch or has non-unloadable data (e.g. objc, tlv)
+    leaveMapped        :  1,  // RTLD_NODELETE
+    hasReadOnlyObjC    :  1,  // Has __DATA_CONST,__objc_selrefs section
+    pre2022Binary      :  1,
+    isPremapped        :  1,  // mapped by exclave core
+    hasUUIDLoadCommand :  1,
+    hasWeakDefs        :  1,
+    hasTLVs            :  1,
+    belowLibSystem     :  1,
+    hasFuncVarFixups   :  1,
+    padding            :  1;
+    uint16_t    index       : 15,   // index into PrebuiltLoaderSet
+    app         :  1;   // app vs dyld cache PrebuiltLoaderSet
+    //    LoaderRef           ref;
+    uuid_t              uuid;
+    uint32_t            cpusubtype;
+    uint32_t            unused;
+    
+     struct mach_header_64* header;
+    union {
+        struct {
+            uint16_t            pathOffset;
+            uint16_t            dependentLoaderRefsArrayOffset; // offset to array of LoaderRef
+            uint16_t            dependentKindArrayOffset;       // zero if all deps normal
+            uint16_t            fixupsLoadCommandOffset;
+            
+            uint16_t            altPathOffset;                  // if install_name does not match real path
+            uint16_t            fileValidationOffset;           // zero or offset to FileValidationInfo
+            
+            uint16_t            hasInitializers      :  1,
+            isOverridable        :  1,      // if in dyld cache, can roots override it
+            supportsCatalyst     :  1,      // if false, this cannot be used in catalyst process
+            isCatalystOverride   :  1,      // catalyst side of unzippered twin
+            regionsCount         : 12;
+            uint16_t            regionsOffset;                  // offset to Region array
+            
+            uint16_t            depCount;
+            uint16_t            bindTargetRefsOffset;
+            uint32_t            bindTargetRefsCount;            // bind targets can be large, so it is last
+            // After this point, all offsets in to the PrebuiltLoader need to be 32-bits as the bind targets can be large
+            
+            uint32_t            objcBinaryInfoOffset;           // zero or offset to ObjCBinaryInfo
+            uint16_t            indexOfTwin;                    // if in dyld cache and part of unzippered twin, then index of the other twin
+            uint16_t            reserved1;
+            
+            uint64_t            exportsTrieLoaderOffset;
+            uint32_t            exportsTrieLoaderSize;
+            uint32_t            vmSpace;
+            
+            //            CodeSignatureInFile codeSignature;
+            uint32_t   fileOffset;
+            uint32_t   size;
+            
+            uint32_t            patchTableOffset;
+            
+            uint32_t            overrideBindTargetRefsOffset;
+            uint32_t            overrideBindTargetRefsCount;
+            
+            //            SectionLocations    sectionLocations;
+            uint32_t version;
+            uint32_t flags;
+            uint64_t offsets[21];
+            uint64_t sizes[21];
+        } prebuilt;
+        struct {
+            uint64_t     pathOffset         : 16,
+            dependentsSet      :  1,
+            fixUpsApplied      :  1,
+            inited             :  1,
+            hidden             :  1,
+            altInstallName     :  1,
+            lateLeaveMapped    :  1,
+            overridesCache     :  1,
+            allDepsAreNormal   :  1,
+            overrideIndex      : 15,
+            depCount           : 16,
+            delayInit          :  1,
+            padding            :  8;
+            uint64_t             sliceOffset ;
+            //            FileID               fileIdent;
+            uint64_t        _inode;
+            uint64_t        _device;
+            uint64_t        _modTime;
+            bool            _isValid;
+            struct DylibPatch*    overridePatches    ;       //     = nullptr;
+            struct DylibPatch*    overridePatchesCatalystMacTwin;// = nullptr;
+            struct PseudoDylib* pd ; //                            = nullptr;
+            uint32_t             exportsTrieRuntimeOffset ;//      = 0;
+            uint32_t             exportsTrieSize      ;//          = 0;
+            struct SectionLocations     sectionLocations;
+            struct internal_dylib_loader_t*           dependents[1];
+            //            const DylibPatch*    overridePatches                = nullptr;
+            //            const DylibPatch*    overridePatchesCatalystMacTwin = nullptr;
+            //            ConstAuthPseudoDylib pd                             = nullptr;
+            //            uint32_t             exportsTrieRuntimeOffset       = 0;
+            //            uint32_t             exportsTrieSize                = 0;
+        } jit;
+    };
+ };
+
 #pragma mark - globals
 
+#if TARGET_OS_SIMULATOR
+static struct mach_header_64* gDyldMHSim = 0;
+#endif
 static struct mach_header_64* gDyldMH = 0;
 static struct mach_header_64* gDyldDylib = 0;
 static struct dyld_all_image_infos *gAllImageInfos = NULL;
@@ -165,6 +341,39 @@ void* mmap_test_file(const char *filename) {
 }
 
 
+const struct mach_header_64 *
+dyld_sim_header(void)
+{
+    typedef  void* dyld_process_info;
+    extern dyld_process_info _dyld_process_info_create(task_t task, uint64_t timestamp, kern_return_t* kernelError);
+
+    // retain/release dyld_process_info for specified task
+    extern void  _dyld_process_info_release(dyld_process_info info);
+    extern void  _dyld_process_info_retain(dyld_process_info info);
+
+    // iterate all images in process
+    extern void _dyld_process_info_for_each_image(dyld_process_info info, void (^callback)(uint64_t machHeaderAddress, const uuid_t uuid, const char* path));
+
+    // iterate all aot images in process
+    extern void _dyld_process_info_for_each_aot_image(dyld_process_info info, bool (^callback)(uint64_t x86Address, uint64_t aotAddress, uint64_t aotSize, uint8_t* aotImageKey, size_t aotImageKeySize))  ;//__API_UNAVAILABLE(ios, tvos, watchos) ;//__API_UNAVAILABLE(bridgeos);
+    
+    kern_return_t kr = KERN_SUCCESS;
+    dyld_process_info pinfo = _dyld_process_info_create(mach_task_self(), 0, &kr);
+    if (kr) {
+        return NULL;
+    }
+    __block struct mach_header_64 *dyld_sim_hdr = NULL;
+    _dyld_process_info_for_each_image(pinfo, ^(uint64_t machHeaderAddress, const unsigned char *uuid, const char *path) {
+        if (!dyld_sim_hdr && strstr(path, "/usr/lib/dyld_sim")) {
+            dyld_sim_hdr = (void*)machHeaderAddress;
+        }
+    });
+    
+    _dyld_process_info_release(pinfo);
+    return (void*)dyld_sim_hdr;
+}
+
+
 static bool find_private_dyld_functions(void) {
     
     task_dyld_info_data_t info = {0};
@@ -175,18 +384,24 @@ static bool find_private_dyld_functions(void) {
     gAllImageInfos = (void*)info.all_image_info_addr;
     gDyldMH = (struct mach_header_64*)gAllImageInfos->dyldImageLoadAddress;
     
+
+#if TARGET_OS_SIMULATOR
+    // we need the heavier APIs, as the other ones won't cut it
+    gDyldMHSim = (void*)dyld_sim_header();
+    assert(gDyldMHSim);
+#endif
+    
     struct dyld_image_info *infos = (void*)gAllImageInfos->infoArray;
     for (int i = 0; i < gAllImageInfos->infoArrayCount; i++) {
+        printf("%s\n", infos[i].imageFilePath);
         if (strstr(infos[i].imageFilePath, "/libdyld.dylib")) {
             gDyldDylib = (void*)infos[i].imageLoadAddress;
         }
     }
     
     __block uintptr_t dyldRuntimeStateVTable = 0;
-    
     mh_for_each_symbol(gDyldMH,  ^(const char *symbolName, uint64_t n_value, uint8_t n_type, uint8_t n_sect, uint16_t n_desc, bool *stop) {
         
-        //        printf("%p, %s\n", n_value, symbolName);
         void* addr = (void*)(n_value);
         
         // dyld4::JustInTimeLoader::make(dyld4::RuntimeState&, dyld3::MachOFile const*, char const*, dyld4::FileID const&, unsigned long long, bool, bool, bool, unsigned short, mach_o::Layout const*)
@@ -388,6 +603,72 @@ static void* handleFromLoader(const Dyld4JustInTimeLoader* ldr, bool firstOnly)
 }
 
 
+// using inline asm to avoid the compiler complaining about ptrauth
+__attribute__((no_stack_protector))
+static inline uint64_t sign_ptr(uint64_t unsignedAddr,
+                                           void *loc,
+                                           bool addrDiv,
+                                           uint16_t diversity,
+                                           uint8_t key)
+{
+    uint64_t result;
+    uint64_t disc = (uint16_t)diversity;
+
+    if (unsignedAddr == 0)
+        return 0;
+
+    if (addrDiv) {
+        // Match the compiler pattern:
+        // extendedDiscriminator = blend(loc, diversity)
+        // implemented as inserting diversity into bits [63:48] of loc
+        disc = (uint64_t)loc;
+        disc &= ~(0xFFFFULL << 48);
+        disc |= ((uint64_t)diversity << 48);
+    }
+
+    __asm__ volatile(
+        "cmp    %w[k], #0                 \n"
+        "b.eq   1f                        \n"
+        "cmp    %w[k], #1                 \n"
+        "b.eq   2f                        \n"
+        "cmp    %w[k], #2                 \n"
+        "b.eq   3f                        \n"
+        "cmp    %w[k], #3                 \n"
+        "b.eq   4f                        \n"
+        "mov    %x[out], xzr              \n"
+        "b      5f                        \n"
+
+        "1:                               \n"
+        "mov    %x[out], %x[in]           \n"
+        "pacia  %x[out], %x[disc]         \n"
+        "b      5f                        \n"
+
+        "2:                               \n"
+        "mov    %x[out], %x[in]           \n"
+        "pacib  %x[out], %x[disc]         \n"
+        "b      5f                        \n"
+
+        "3:                               \n"
+        "mov    %x[out], %x[in]           \n"
+        "pacda  %x[out], %x[disc]         \n"
+        "b      5f                        \n"
+
+        "4:                               \n"
+        "mov    %x[out], %x[in]           \n"
+        "pacdb  %x[out], %x[disc]         \n"
+
+        "5:                               \n"
+        : [out] "=&r" (result)
+        : [in] "r" (unsignedAddr),
+          [disc] "r" (disc),
+          [k] "r" ((uint32_t)key)
+        : "cc"
+    );
+
+    return result;
+}
+
+
 #pragma mark - public
 
 static void* _internal_dlopen_mmap(void *mmap_mem, void** out_memory, bool skip_load) {
@@ -475,7 +756,7 @@ static void* _internal_dlopen_mmap(void *mmap_mem, void** out_memory, bool skip_
             return NULL;
         }
         
-    } else { // < ios 26
+    } else { // ! ios26+
         resolved_memory = mmap_mem;
         mh_for_each_lc((struct mach_header_64*)resolved_memory, ^(struct load_command *cmd, bool *stop) {
             if (cmd->cmd == LC_SEGMENT_64) {
@@ -515,11 +796,20 @@ static void* _internal_dlopen_mmap(void *mmap_mem, void** out_memory, bool skip_
             *stop = true;
         }
     });
-    snprintf(dylibname, 1024, "[MEMORY]/%p/%s", resolved_memory, dylibID ? dylibID : "fuck_yeah");
     
+    snprintf(dylibname, 1024, "[MEMORY]/%p/%s", resolved_memory, dylibID ? dylibID : "fuck_yeah");
     if (strlen(dylibname) == 0) {
         snprintf(dylibname, 1024, "[MEMORY] fuck yeah motherfucker %d", ++counter);
     }
+    
+//    task_dyld_info_data_t info = {0};
+//    mach_msg_type_number_t info_sz = TASK_DYLD_INFO_COUNT;
+//    if (task_info(mach_task_self(), TASK_DYLD_INFO, (task_info_t)&info, &info_sz)) {
+//        return false;
+//    }
+//    gAllImageInfos = (void*)info.all_image_info_addr;
+//    gDyldMH = (struct mach_header_64*)gAllImageInfos->dyldImageLoadAddress;
+    
     if (os_thread_self_unrestrict_tpro_to_rw(gDyldMH) == false) {
         return NULL;
     }
@@ -534,10 +824,10 @@ static void* _internal_dlopen_mmap(void *mmap_mem, void** out_memory, bool skip_
                                                       0     /* dylibIndex      */,
                                                       (void*)NULL  /* layout          */,
                                                       false /* premapped*/);
-    
-    
+   
+    struct internal_dylib_loader_t *l = (struct internal_dylib_loader_t*)loader;
     if (!skip_load) {
-        
+       
         
         Finder loaderFinder = ^(DyldDiagnostics* loadDiag, void* Platform, const char* loadPath, struct LoadOptions* options) {
             char resolvedPath[1024];
@@ -595,6 +885,7 @@ static void* _internal_dlopen_mmap(void *mmap_mem, void** out_memory, bool skip_
 #endif
         };
         loadDependentsFunc(loader, &diag, gAPIs, &options);
+        
 #if !TARGET_OS_SIMULATOR
         // TODO: the path is all jacked up for simulator, you might need to impelement a finder
 #if 0
@@ -610,6 +901,7 @@ static void* _internal_dlopen_mmap(void *mmap_mem, void** out_memory, bool skip_
         
         // layout shows that the gAPIs is passed in at space[0] which then has a bool usually false following it.
         // This param is not used as the logic only kicks in when the dylib is in the shared cache, but still...
+      
         Dyld4CacheDataConstLazyScopedWriter scoped = {0};
         scoped.space[0] = (uintptr_t)gAPIs;
         if (applyFixupsFunc) {
@@ -617,6 +909,55 @@ static void* _internal_dlopen_mmap(void *mmap_mem, void** out_memory, bool skip_
         } else {
             applyFixupsFuncBackup(loader, &diag, gAPIs, &scoped, true, NULL);
         }
+        
+        // applyFixupsFunc didn't work, try manual w/ static lib
+            
+        // we'll go through and get all the external libs w/ handles
+        void *handles[200] = {};
+        void **h = handles;
+        __block int handleCount = 0;
+        h[handleCount++] = RTLD_SELF;
+        mh_for_each_lc(l->header, ^(struct load_command * _Nonnull cmd, bool * _Nonnull stop) {
+            if (cmd->cmd == LC_LOAD_DYLIB || cmd->cmd == LC_LOAD_WEAK_DYLIB || cmd->cmd == LC_LOAD_UPWARD_DYLIB) {
+                if (handleCount > 200) {
+                    return;
+                }
+                struct dylib_command* dcmd = (struct dylib_command*)cmd;
+                const char* name = (char*)((uintptr_t)dcmd + dcmd->dylib.name.offset);
+                h[handleCount++] = dlopen(name, RTLD_NOW);
+            }
+        });
+        
+        if (handleCount > 200) {
+            log_err("wth over 200 lc dylib load commands!?");
+            return NULL;
+        }
+            
+        
+//        dyld_iterate_mh_binds(l->header, ^(struct remote_bind_fixups *f, int i, size_t total) {
+//            uintptr_t p = 0;
+//            uint64_t* bindLocation = (void*)(f->bindLocation);
+//            if (f->isBind) {
+//                void *handle = h[f->libOrdinal];
+//                // add +1 because symbols will usually have the _ at the start, fallback to the entire if failure
+//                p = (uint64_t)dlsym(handle, (const char*)( f->symbolName + 1));
+//                if (!p) {
+//                    p = (uint64_t) (dlsym(handle, (const char*)( f->symbolName )));
+//                }
+//            } else {
+//                p = f->rebase.targetVmOffset;
+//            }
+//            
+//            if (f->authenticated) {
+//                p = sign_ptr(p, bindLocation, f->auth.usesAddrDiversity, f->auth.diversity, f->auth.key);
+//            }
+//            
+//            *bindLocation = p;
+//        });
+        
+        
+        l->jit.fixUpsApplied = true;
+        
         
         if (DIAG_ERROR(diag)) {
             log_error("applyFixups failure %s %p\n", GET_DIAG_MSG(diag), (void*)resolved_memory);
@@ -638,7 +979,7 @@ static void* _internal_dlopen_mmap(void *mmap_mem, void** out_memory, bool skip_
         spanLoader.next = loaders;
         notifyLoadFunc(gAPIs, &spanLoader);
         
-        // TODO: is this ok?
+        // TODO: is this ok to free, does dyld do a copy or a move?
 //        free(loaders);
     }
     
@@ -650,9 +991,9 @@ static void* _internal_dlopen_mmap(void *mmap_mem, void** out_memory, bool skip_
     
     // at this point we should be good on setup, notify lldb and update the RuntimeState
     // it seems to freeze here on debugging so just remove this
-#if !TARGET_OS_SIMULATOR
+//#if !TARGET_OS_SIMULATOR
     notifyDebuggerFunc(gAPIs, loader);
-#endif
+//#endif
     
     // change TPRO stuff back to read only
     os_thread_self_enforce_tpro_to_ronly(gDyldMH);
@@ -677,3 +1018,28 @@ void* dlopen_register_memory(void *mmap_mem) {
     return _internal_dlopen_mmap(mmap_mem, NULL, true);
 }
 
+
+
+void dlopen_dump_handle(void* handle) {
+    
+    if (handle == RTLD_SELF || handle == RTLD_MAIN_ONLY || handle == RTLD_DEFAULT) {
+        return;
+    }
+    
+    
+    if (gDyldMH == NULL) {
+        task_dyld_info_data_t info = {0};
+        mach_msg_type_number_t info_sz = TASK_DYLD_INFO_COUNT;
+        if (task_info(mach_task_self(), TASK_DYLD_INFO, (task_info_t)&info, &info_sz)) {
+            return;
+        }
+        gAllImageInfos = (void*)info.all_image_info_addr;
+        gDyldMH = (struct mach_header_64*)gAllImageInfos->dyldImageLoadAddress;
+    }
+    struct internal_dylib_loader_t *loader = (void*)(((uintptr_t)handle ^ (uintptr_t)gDyldMH) & ~1UL);
+    
+    printf("");
+
+
+
+}
